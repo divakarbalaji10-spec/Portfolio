@@ -1923,7 +1923,7 @@
     /* ---------- renderer setup ---------- */
     let gooCv = $('#symbioteCanvas');
     const GOO = { gl: null, c2d: null, dpr: 1, ms: .5, mask: document.createElement('canvas') };
-    GOO.mctx = GOO.mask.getContext('2d');
+    GOO.mctx = GOO.mask.getContext('2d', { alpha: false, willReadFrequently: true });
 
     (function initGooGL() {
       const cv = document.createElement('canvas');
@@ -1971,14 +1971,23 @@
           float wave = uPulse * exp(-pow((d - uRing) * 7., 2.));
           return dome + dome * (n * .9 + n2 * .18 + wave * .8);
         }
+        #ifdef HPASS
+        void main(){
+          if (texture2D(uH, vUv).r <= 0.) { gl_FragColor = vec4(0.); return; }
+          float v = clamp(hgt(vUv) / 3., 0., 1.) * 255.;
+          gl_FragColor = vec4(floor(v) / 255., fract(v), 0., 1.);
+        }
+        #else
+        uniform sampler2D uHt;     // precomputed height field (one hgt() per pixel instead of four)
+        float hgt2(vec2 uv){ vec2 c = texture2D(uHt, uv).rg; return (c.r + c.g / 255.) * 3.; }
         void main(){
           float a  = smoothstep(.40, .52, texture2D(uA, vUv).r);
           float sh = texture2D(uH, vUv + vec2(-.005, .009)).r;      // light from top-left, shadow falls down-right
           float sa = smoothstep(.02, .7, sh) * .38 * (1. - a);
           if (a < .002) { gl_FragColor = vec4(0., 0., 0., sa); return; }
           vec2 e = uPx * 2.;
-          float hl = hgt(vUv - vec2(e.x, 0.)), hr = hgt(vUv + vec2(e.x, 0.));
-          float hd = hgt(vUv - vec2(0., e.y)), hu = hgt(vUv + vec2(0., e.y));
+          float hl = hgt2(vUv - vec2(e.x, 0.)), hr = hgt2(vUv + vec2(e.x, 0.));
+          float hd = hgt2(vUv - vec2(0., e.y)), hu = hgt2(vUv + vec2(0., e.y));
           vec2 g = vec2((hr - hl) / (2. * e.x * uAspect), (hu - hd) / (2. * e.y));
           vec3 n = normalize(vec3(-g * .018, 1.));
           vec3 L = normalize(vec3(-.45, .55, .7));
@@ -1995,7 +2004,8 @@
                    + vec3(.16, .19, .28) * fres
                    + vec3(.07, .075, .095) * band;
           gl_FragColor = vec4(col * a, a + sa);
-        }`;
+        }
+        #endif`;
       try {
         const mk = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
         const prog = fs => {
@@ -2007,7 +2017,7 @@
           for (let i = 0; i < n; i++) { const nm = gl.getActiveUniform(p, i).name; u[nm] = gl.getUniformLocation(p, nm); }
           return { p, u };
         };
-        GOO.blur = prog(BLUR); GOO.shade = prog(SHADE);
+        GOO.blur = prog(BLUR); GOO.shade = prog(SHADE); GOO.hpass = prog(SHADE.replace('varying vec2 vUv;', '#define HPASS\n        varying vec2 vUv;'));
       } catch (e) { console.warn('Symbiote shader fallback:', e); GOO.c2d = gooCv.getContext('2d'); return; }
 
       const buf = gl.createBuffer();
@@ -2023,7 +2033,7 @@
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         return t;
       };
-      GOO.tm = tex(); GOO.ta = tex(); GOO.tb = tex(); GOO.tc = tex();
+      GOO.tm = tex(); GOO.ta = tex(); GOO.tb = tex(); GOO.tc = tex(); GOO.th = tex();
       GOO.fbo = {};
       GOO.gl = gl;
       gooCv.replaceWith(cv); gooCv = cv;
@@ -2044,6 +2054,13 @@
           gl.bindFramebuffer(gl.FRAMEBUFFER, GOO.fbo[k]);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, GOO[k], 0);
         }
+      }
+      gl.bindTexture(gl.TEXTURE_2D, GOO.th);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gooCv.width, gooCv.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      if (!GOO.fbo.th) {
+        GOO.fbo.th = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, GOO.fbo.th);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, GOO.th, 0);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
@@ -2198,12 +2215,25 @@
       pass('tm', 'ta', .8, 0);  pass('ta', 'tb', 0, .8);       // light blur  -> silhouette (blobs merge like goo)
       pass('tb', 'ta', 2.6, 0); pass('ta', 'tc', 0, 2.6);      // heavy blur  -> rounded, wet surface
 
+      gl.viewport(0, 0, gooCv.width, gooCv.height);
+      // height field pass: same full resolution, computed once per pixel
+      const Hp = GOO.hpass;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, GOO.fbo.th);
+      gl.useProgram(Hp.p);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, GOO.tc); gl.uniform1i(Hp.u.uH, 1);
+      gl.uniform1f(Hp.u.uAspect, g.W / g.H);
+      gl.uniform1f(Hp.u.uTime, t % 1000);
+      gl.uniform2f(Hp.u.uOrigin, g.ox / g.W, 1 - g.oy / g.H);
+      gl.uniform1f(Hp.u.uRing, ring);
+      gl.uniform1f(Hp.u.uPulse, pulse);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
       const S = GOO.shade;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, gooCv.width, gooCv.height);
       gl.useProgram(S.p);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, GOO.tb); gl.uniform1i(S.u.uA, 0);
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, GOO.tc); gl.uniform1i(S.u.uH, 1);
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, GOO.th); gl.uniform1i(S.u.uHt, 2);
       gl.uniform2f(S.u.uPx, 1 / gooCv.width, 1 / gooCv.height);
       gl.uniform1f(S.u.uAspect, g.W / g.H);
       gl.uniform1f(S.u.uTime, t % 1000);
